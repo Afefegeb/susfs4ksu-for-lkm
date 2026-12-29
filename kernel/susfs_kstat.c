@@ -58,6 +58,7 @@
 #include "susfs_abi.h"
 #include "susfs_log.h"
 #include "sus_path.h"
+#include "sus_mount.h"
 #include "susfs_control.h"
 #include "susfs_dirent.h"
 #include "susfs_helpers.h"
@@ -552,16 +553,19 @@ static DEFINE_MUTEX(kstat_maps_ctl_lock);
  * so without this a write that is already inside the handler could arm the kretprobe again after
  * the module started going away - its handler would then outlive the module. */
 static bool kstat_maps_exiting;
+static void kstat_statfs_arm_locked(void);
+static void kstat_statfs_disarm_locked(void);
 
 static void kstat_maps_arm(void)
 {
 	int rc;
 
 	mutex_lock(&kstat_maps_ctl_lock);
-	if (kstat_maps_exiting) {
+	if (kstat_maps_exiting || susfs_kstat_table_empty()) {
 		mutex_unlock(&kstat_maps_ctl_lock);
 		return;
 	}
+	kstat_statfs_arm_locked();
 	if (kstat_maps_registered) {
 		mutex_unlock(&kstat_maps_ctl_lock);
 		return;
@@ -590,12 +594,14 @@ static void kstat_maps_disarm(void)
 	 * permanent, so disarming at runtime would make kstat_maps_arm() refuse for the rest of the
 	 * module's life.  Such a caller needs its own _locked() variant. */
 	kstat_maps_exiting = true;
+	kstat_statfs_disarm_locked();
 	if (!kstat_maps_registered) {
 		mutex_unlock(&kstat_maps_ctl_lock);
 		return;
 	}
 	susfs_hook_unregister(&kstat_map_hook);
-	kstat_maps_registered = false;	mutex_unlock(&kstat_maps_ctl_lock);
+	kstat_maps_registered = false;
+	mutex_unlock(&kstat_maps_ctl_lock);
 }
 
 /* Why the vfs_getattr fallback is not here any more (it stood exactly where these counters now
@@ -696,6 +702,7 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	 * entry between the match and the copy_to_user below, which must not run under a spinlock. */
 	struct sus_kstat_snapshot snap;
 	const struct sus_kstat_snapshot *e = &snap;
+	unsigned char raw[sizeof(struct stat)];
 	unsigned long ino = 0, dev = 0;
 	unsigned long v;
 	unsigned int v32;
@@ -728,108 +735,84 @@ static bool susfs_kstat_spoof_statbuf(struct kstat_call_state *st, unsigned long
 	if (!susfs_kstat_rule_allows(&snap))
 		return false;
 
+	/* Batch all field rewrites through one copy_from_user + one copy_to_user
+	 * instead of up to 12 separate PAN-toggling uaccess calls. */
+	if (copy_from_user(raw, (void __user *)statbuf, sizeof(raw))) {
+		atomic_inc(&st->cnt->uaccess);
+		return false;
+	}
+
 	if (e->flags & KSTAT_SPOOF_INO) {
 		v = e->spoofed_ino;
-		if (copy_to_user((void __user *)(statbuf + ST_INO_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_INO_OFF, &v, sizeof(v));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_DEV) {
 		v = e->spoofed_dev;
-		if (copy_to_user((void __user *)(statbuf + ST_DEV_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_DEV_OFF, &v, sizeof(v));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_NLINK) {
 		v32 = e->spoofed_nlink;
-		if (copy_to_user((void __user *)(statbuf + ST_NLINK_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_NLINK_OFF, &v32, sizeof(v32));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_SIZE) {
 		v64 = e->spoofed_size;
-		if (copy_to_user((void __user *)(statbuf + ST_SIZE_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_SIZE_OFF, &v64, sizeof(v64));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_BLKSIZE) {
 		v32 = (unsigned int)e->spoofed_blksize;
-		if (copy_to_user((void __user *)(statbuf + ST_BLKSIZE_OFF), &v32, sizeof(v32))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_BLKSIZE_OFF, &v32, sizeof(v32));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_BLOCKS) {
 		v64 = e->spoofed_blocks;
-		if (copy_to_user((void __user *)(statbuf + ST_BLOCKS_OFF), &v64, sizeof(v64))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_BLOCKS_OFF, &v64, sizeof(v64));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_SEC) {
 		sl = e->spoofed_atime_tv_sec;
-		if (copy_to_user((void __user *)(statbuf + ST_ATIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_ATIME_OFF, &sl, sizeof(sl));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_NSEC) {
 		v = e->spoofed_atime_tv_nsec;
-		if (copy_to_user((void __user *)(statbuf + ST_ATIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_ATIME_NSEC_OFF, &v, sizeof(v));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_SEC) {
 		sl = e->spoofed_mtime_tv_sec;
-		if (copy_to_user((void __user *)(statbuf + ST_MTIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_MTIME_OFF, &sl, sizeof(sl));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_MTIME_TV_NSEC) {
 		v = e->spoofed_mtime_tv_nsec;
-		if (copy_to_user((void __user *)(statbuf + ST_MTIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_MTIME_NSEC_OFF, &v, sizeof(v));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_SEC) {
 		sl = e->spoofed_ctime_tv_sec;
-		if (copy_to_user((void __user *)(statbuf + ST_CTIME_OFF), &sl, sizeof(sl))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_CTIME_OFF, &sl, sizeof(sl));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_CTIME_TV_NSEC) {
 		v = e->spoofed_ctime_tv_nsec;
-		if (copy_to_user((void __user *)(statbuf + ST_CTIME_NSEC_OFF), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + ST_CTIME_NSEC_OFF, &v, sizeof(v));
 		rewrote = true;
 	}
 
-	if (!rewrote)
+	if (!rewrote) {
 		atomic_inc(&st->cnt->match_noflag);
-	else
-		atomic_inc(&st->cnt->rewrite);
-	return rewrote;
+		return false;
+	}
+	if (copy_to_user((void __user *)statbuf, raw, sizeof(raw))) {
+		atomic_inc(&st->cnt->uaccess);
+		return false;
+	}
+	atomic_inc(&st->cnt->rewrite);
+	return true;
 }
 
 /* AArch32 (compat) statbuf layouts.  There are TWO, and which one a syscall fills is decided by
@@ -1332,17 +1315,13 @@ static_assert(sizeof(struct statx) == 256, "statx size");
 static_assert(sizeof(((struct statx *)0)->stx_ino) == 8, "statx stx_ino is u64");
 static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64");
 
-/* Read a field of the buffer, write the spoofed value back only when the mask carries the field. */
+/* Write the spoofed value into the local copy only when the mask carries the field. */
 #define STATX_FIELD_U64(off, val, mbit)						\
 	do {									\
 		if (eff & (mbit)) {						\
 			u64 __v = (u64)(val);					\
 										\
-			if (copy_to_user((void __user *)(sbuf + (off)), &__v,	\
-					 sizeof(__v))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
-				return false;					\
-			}							\
+			memcpy(raw + (off), &__v, sizeof(__v));			\
 			rewrote = true;						\
 		}								\
 	} while (0)
@@ -1353,11 +1332,7 @@ static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64
 			s32 __v = (s32)(val);					\
 			u32 __u = (u32)__v;					\
 										\
-			if (copy_to_user((void __user *)(sbuf + (off)), &__u,	\
-					 sizeof(__u))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
-				return false;					\
-			}							\
+			memcpy(raw + (off), &__u, sizeof(__u));			\
 			rewrote = true;						\
 		}								\
 	} while (0)
@@ -1367,11 +1342,7 @@ static_assert(sizeof(((struct statx *)0)->stx_size) == 8, "statx stx_size is u64
 		if (eff & (mbit)) {						\
 			u32 __v = (u32)(val);					\
 										\
-			if (copy_to_user((void __user *)(sbuf + (off)), &__v,	\
-					 sizeof(__v))) {			\
-				atomic_inc(&st->cnt->uaccess);			\
-				return false;					\
-			}							\
+			memcpy(raw + (off), &__v, sizeof(__v));			\
 			rewrote = true;						\
 		}								\
 	} while (0)
@@ -1383,6 +1354,7 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	const struct susfs_statx_offs *o = &kstat_statx_offs;
 	struct sus_kstat_snapshot snap;
 	const struct sus_kstat_snapshot *e = &snap;
+	unsigned char raw[sizeof(struct statx)];
 	unsigned long ino = 0;
 	unsigned int dev = 0;
 	u32 dev_major = 0, dev_minor = 0;
@@ -1415,10 +1387,6 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		return false;
 	}
 	dev = new_encode_dev(MKDEV(dev_major, dev_minor));
-	if (copy_from_user(&buf_mask, (void __user *)(sbuf + o->mask), sizeof(buf_mask))) {
-		atomic_inc(&st->cnt->uaccess);
-		return false;
-	}
 
 	if (!susfs_kstat_lookup(ino, dev, &snap)) {
 		atomic_inc(&st->cnt->miss_lookup);
@@ -1427,6 +1395,11 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	if (!susfs_kstat_rule_allows(&snap))
 		return false;
 
+	if (copy_from_user(raw, (void __user *)sbuf, sizeof(raw))) {
+		atomic_inc(&st->cnt->uaccess);
+		return false;
+	}
+	memcpy(&buf_mask, raw + o->mask, sizeof(buf_mask));
 	eff = req_mask | buf_mask;
 
 	if (e->flags & KSTAT_SPOOF_INO)
@@ -1441,10 +1414,7 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 	if (e->flags & KSTAT_SPOOF_BLKSIZE) {
 		s32 v = (s32)e->spoofed_blksize;
 
-		if (copy_to_user((void __user *)(sbuf + o->blksize), &v, sizeof(v))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + o->blksize, &v, sizeof(v));
 		rewrote = true;
 	}
 	if (e->flags & KSTAT_SPOOF_ATIME_TV_SEC)
@@ -1468,19 +1438,17 @@ static bool susfs_kstat_spoof_statx(struct kstat_call_state *st, unsigned long s
 		unsigned int maj = (enc & 0xfff00u) >> 8;
 		unsigned int min = MINOR(new_decode_dev(enc));
 
-		if (copy_to_user((void __user *)(sbuf + o->dev), &maj, sizeof(maj))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
-		if (copy_to_user((void __user *)(sbuf + o->dev_minor), &min, sizeof(min))) {
-			atomic_inc(&st->cnt->uaccess);
-			return false;
-		}
+		memcpy(raw + o->dev, &maj, sizeof(maj));
+		memcpy(raw + o->dev_minor, &min, sizeof(min));
 		rewrote = true;
 	}
 
 	if (!rewrote) {
 		atomic_inc(&st->cnt->match_noflag);
+		return false;
+	}
+	if (copy_to_user((void __user *)sbuf, raw, sizeof(raw))) {
+		atomic_inc(&st->cnt->uaccess);
 		return false;
 	}
 
@@ -1649,16 +1617,21 @@ static __nocfi void susfs_kstat_post(long nr, bool compat, const unsigned long *
 		return;
 	case __NR_statx:
 	case COMPAT_STATX_NR:	/* 397 IS the native statx body: same buffer, same mask, 32-bit ptr */
+	{
+		unsigned long sbuf;
 
 		/* The arguments come from the wrapper now - see the note above. */
 		if (!args[4]) {
 			atomic_inc(&c->no_buf);
 			return;
 		}
-		susfs_kstat_spoof_statx(&st,
-			st.compat ? (unsigned long)compat_ptr((u32)args[4]) : args[4],
-			(u32)args[3]);
+		sbuf = st.compat ? (unsigned long)compat_ptr((u32)args[4]) : args[4];
+		susfs_kstat_spoof_statx(&st, sbuf, (u32)args[3]);
+		/* Ride the same FP wrapper for sus_mount's stx_mnt_id rewrite, avoiding
+		 * kretprobe BRK traps on every statx(2) call. */
+		sus_mount_spoof_statx_user(sbuf);
 		return;
+	}
 	case COMPAT_FSTATAT64_NR:
 
 		/* The arguments come from the wrapper now - see the note above. */
@@ -2334,6 +2307,34 @@ static struct kretprobe kr_kstat_statfs = {
 };
 
 static bool kstat_statfs_registered;
+static bool kstat_statx_fp_ok;
+
+bool susfs_kstat_statx_fp_armed(void)
+{
+	return READ_ONCE(kstat_statx_fp_ok);
+}
+
+static void kstat_statfs_arm_locked(void)
+{
+	if (kstat_statfs_registered || susfs_kstat_table_empty())
+		return;
+	if (!register_kretprobe(&kr_kstat_statfs)) {
+		kstat_statfs_registered = true;
+		SUSFS_LOGI("kstat statfs: vfs_statfs kretprobe armed lazily\n");
+	} else {
+		susfs_krp_forget_addr(&kr_kstat_statfs);
+		pr_warn("kstat statfs: register_kretprobe(vfs_statfs) failed - statfs spoofing stays off\n");
+	}
+}
+
+static void kstat_statfs_disarm_locked(void)
+{
+	if (!kstat_statfs_registered)
+		return;
+	unregister_kretprobe(&kr_kstat_statfs);
+	susfs_krp_forget_addr(&kr_kstat_statfs);
+	kstat_statfs_registered = false;
+}
 
 int susfs_kstat_init(void)
 {
@@ -2363,6 +2364,8 @@ int susfs_kstat_init(void)
 				h->name, rc);
 			continue;
 		}
+		if (h->nr == __NR_statx)
+			WRITE_ONCE(kstat_statx_fp_ok, true);
 		kstat_hooks_armed++;
 	}
 	if (!kstat_hooks_armed) {
@@ -2394,14 +2397,8 @@ int susfs_kstat_init(void)
 		nkstat, kstat_hooks_armed, (unsigned int)ARRAY_SIZE(kstat_hooks),
 		kstat_proc_entry != NULL);
 
-	/* statfs face: not fatal when it cannot arm (the stat rewrite above is
-	 * the feature; statfs() then answers with the kernel's own numbers). */
-	if (!register_kretprobe(&kr_kstat_statfs)) {
-		kstat_statfs_registered = true;
-		SUSFS_LOGI("kstat statfs: vfs_statfs kretprobe armed\n");
-	} else {
-		pr_warn("kstat statfs: register_kretprobe(vfs_statfs) failed - statfs spoofing stays off\n");
-	}
+	/* Defer the vfs_statfs kretprobe until the first kstat rule is added so an
+	 * empty rule table pays zero BRK exception overhead on statfs/fstatfs. */
 	return 0;
 }
 
@@ -2410,6 +2407,7 @@ void susfs_kstat_exit(void)
 	int i;
 
 	kstat_maps_disarm();
+	WRITE_ONCE(kstat_statx_fp_ok, false);
 
 	/* Every entry is restored first and the drain runs after all of them: restoring stops new
 	 * callers, and susfs_fp_drain() is what covers a task that already picked one of our wrappers
@@ -2428,10 +2426,6 @@ void susfs_kstat_exit(void)
 	if (kstat_proc_entry) {
 		proc_remove(kstat_proc_entry);
 		kstat_proc_entry = NULL;
-	}
-	if (kstat_statfs_registered) {
-		unregister_kretprobe(&kr_kstat_statfs);
-		kstat_statfs_registered = false;
 	}
 	kstat_table_clear();
 }

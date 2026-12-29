@@ -134,11 +134,14 @@ int susfs_create_name_hidden(int dfd, const char __user *path,
 	rc = susfs_create_vfs_status(op, &v);
 	if (rc < 0)
 		goto out;
+	if (v.state == SUSFS_CREATE_ST_ABSENT && !sus_path_pending_present())
+		goto out;
 
 	v.kind = kind;
 	v.link_old = link_old;
 	create_view_fill_caller(&v);
-	susfs_create_vfs_path(op, v.path, sizeof(v.path));
+	if (v.state == SUSFS_CREATE_ST_ABSENT)
+		susfs_create_vfs_path(op, v.path, sizeof(v.path));
 
 	rc = create_view_decide(&v, &d);
 	if (rc)

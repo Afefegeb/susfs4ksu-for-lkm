@@ -134,7 +134,7 @@ next_line:
  * list.  Returns the number of packages found, or -errno. */
 static int priority_build_bitmap(const char *apps, unsigned long *bits)
 {
-	struct cred *new_cred;
+	struct cred *new_cred = NULL;
 	const struct cred *old_cred = NULL;
 	struct file *f;
 	loff_t pos = 0;

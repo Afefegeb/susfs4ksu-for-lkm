@@ -86,13 +86,7 @@ static void *pfn_selinux_state;
 
 static bool susfs_selinux_has_effective_cap(void)
 {
-	const struct cred *cred = current_cred();
-	int cap;
-
-	for (cap = 0; cap <= CAP_LAST_CAP; cap++)
-		if (cap_raised(cred->cap_effective, cap))
-			return true;
-	return false;
+	return !cap_isclear(current_cred()->cap_effective);
 }
 
 static __nocfi noinline int

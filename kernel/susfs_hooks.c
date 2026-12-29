@@ -249,10 +249,10 @@ int __nocfi susfs_vfs_open_decide(const struct path *path, struct file *file)
  * over path_lookupat; each is armed only when the loader proved it out of
  * line (map slots FILENAME_LOOKUP/PATH_LOOKUPAT).
  */
-extern void susfs_path_lookupat_stub(void);
-extern unsigned long susfs_path_lookupat_tramp;
-extern void susfs_filename_lookup_stub(void);
-extern unsigned long susfs_filename_lookup_tramp;
+extern void susfs_stub_path_lookupat(void);
+extern unsigned long susfs_stub_path_lookupat_tramp;
+extern void susfs_stub_filename_lookup(void);
+extern unsigned long susfs_stub_filename_lookup_tramp;
 
 static long __nocfi
 susfs_lookup_decide(struct path *path, long ret,
@@ -272,8 +272,11 @@ susfs_lookup_decide(struct path *path, long ret,
 	for (i = 0; i < n; i++) {
 		struct susfs_hook *c = READ_ONCE(targets[target].consumers[i]);
 
-		if (c && c->pre)
+		if (c && c->pre) {
 			skip |= c->pre(&ctx);
+			if (skip)
+				break;
+		}
 	}
 	if (!skip)
 		return ret;
@@ -309,8 +312,8 @@ long __nocfi susfs_filename_lookup_decide(unsigned long *saved)
 
 /* path_openat returns struct file *, not a path: the decision runs after the
  * body returned, so it can fput a hidden file and hand back ERR_PTR(-ENOENT). */
-extern void susfs_path_openat_stub(void);
-extern unsigned long susfs_path_openat_tramp;
+extern void susfs_stub_path_openat(void);
+extern unsigned long susfs_stub_path_openat_tramp;
 
 long __nocfi susfs_path_openat_decide(unsigned long *saved)
 {
@@ -326,8 +329,11 @@ long __nocfi susfs_path_openat_decide(unsigned long *saved)
 	for (i = 0; i < n; i++) {
 		struct susfs_hook *c = READ_ONCE(targets[SUSFS_HOOK_TARGET_PATH_OPENAT].consumers[i]);
 
-		if (c && c->pre)
+		if (c && c->pre) {
 			skip |= c->pre(&ctx);
+			if (skip)
+				break;
+		}
 	}
 	if (!skip)
 		return (long)file;
@@ -462,10 +468,10 @@ static void remove_consumer(struct hook_target *t, struct susfs_hook *hook)
 	}
 }
 
-/* __arm64_sys_newuname has a PAC prologue, so it uses the return-hook stub
- * (susfs_lookup_stub.S) instead of the C wrapper form. */
-extern void susfs_uname_stub(void);
-extern unsigned long susfs_uname_tramp;
+/* __arm64_sys_newuname has a PAC prologue, so it uses the trimmed return-hook
+ * stub (susfs_stub.S) instead of the C wrapper form. */
+extern void susfs_stub_uname(void);
+extern unsigned long susfs_stub_uname_tramp;
 
 /* the unified hk_inline_hook() takes the stub through a pointer (NULL means "not set");
  * this keeps the stub call sites readable. */
@@ -575,8 +581,8 @@ static int install_inline(struct hook_target *t, struct susfs_hook *h)
 	}
 	if (t->slot == SUSFS_HOOK_PATH_LOOKUPAT) {
 		rc = susfs_hk_inline_stub(&t->inline_hook, t->symbol,
-					 (unsigned long)susfs_path_lookupat_stub,
-					 &susfs_path_lookupat_tramp);
+					 (unsigned long)susfs_stub_path_lookupat,
+					 &susfs_stub_path_lookupat_tramp);
 		if (rc)
 			return SUSFS_HOOK_INSTALL_FAILED;
 		t->backend = BACKEND_INLINE;
@@ -585,8 +591,8 @@ static int install_inline(struct hook_target *t, struct susfs_hook *h)
 	}
 	if (t->slot == SUSFS_HOOK_FILENAME_LOOKUP) {
 		rc = susfs_hk_inline_stub(&t->inline_hook, t->symbol,
-					 (unsigned long)susfs_filename_lookup_stub,
-					 &susfs_filename_lookup_tramp);
+					 (unsigned long)susfs_stub_filename_lookup,
+					 &susfs_stub_filename_lookup_tramp);
 		if (rc)
 			return SUSFS_HOOK_INSTALL_FAILED;
 		t->backend = BACKEND_INLINE;
@@ -595,8 +601,8 @@ static int install_inline(struct hook_target *t, struct susfs_hook *h)
 	}
 	if (t->slot == SUSFS_HOOK_PATH_OPENAT) {
 		rc = susfs_hk_inline_stub(&t->inline_hook, t->symbol,
-					 (unsigned long)susfs_path_openat_stub,
-					 &susfs_path_openat_tramp);
+					 (unsigned long)susfs_stub_path_openat,
+					 &susfs_stub_path_openat_tramp);
 		if (rc)
 			return SUSFS_HOOK_INSTALL_FAILED;
 		t->backend = BACKEND_INLINE;
@@ -605,8 +611,8 @@ static int install_inline(struct hook_target *t, struct susfs_hook *h)
 	}
 	if (t->slot == SUSFS_HOOK_ARM64_SYS_NEWUNAME) {
 		rc = susfs_hk_inline_stub(&t->inline_hook, t->symbol,
-					 (unsigned long)susfs_uname_stub,
-					 &susfs_uname_tramp);
+					 (unsigned long)susfs_stub_uname,
+					 &susfs_stub_uname_tramp);
 		if (rc)
 			return SUSFS_HOOK_INSTALL_FAILED;
 		t->backend = BACKEND_INLINE;

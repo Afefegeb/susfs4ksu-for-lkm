@@ -74,6 +74,19 @@ static inline long create_post_enotdir(long ret, int dfd,
 	return ret;
 }
 
+static inline long create_post_eexist(long ret, int dfd,
+				      const char __user *upath,
+				      enum susfs_create_kind kind)
+{
+	if (unlikely(ret == -EEXIST)) {
+		long hidden = susfs_create_name_hidden(dfd, upath, kind, false);
+
+		if (hidden < 0)
+			return hidden;
+	}
+	return create_post_enotdir(ret, dfd, upath);
+}
+
 static __nocfi noinline long create_wrap_mkdirat(const struct pt_regs *regs)
 {
 	susfs_syscall_fn_t orig = create_orig(SUSFS_CREATE_MKDIRAT);
@@ -82,6 +95,10 @@ static __nocfi noinline long create_wrap_mkdirat(const struct pt_regs *regs)
 
 	if (!orig)
 		return -ENOSYS;
+	if (!susfs_create_commit_enabled() && !sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[0],
+					  (const char __user *)regs->regs[1],
+					  SUSFS_CREATE_VIEW_MKDIRAT);
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_MKDIRAT, false);
@@ -105,6 +122,10 @@ static __nocfi noinline long create_wrap_mknodat(const struct pt_regs *regs)
 
 	if (!orig)
 		return -ENOSYS;
+	if (!sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[0],
+					  (const char __user *)regs->regs[1],
+					  SUSFS_CREATE_VIEW_MKNODAT);
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_MKNODAT, false);
@@ -122,6 +143,10 @@ static __nocfi noinline long create_wrap_symlinkat(const struct pt_regs *regs)
 
 	if (!orig)
 		return -ENOSYS;
+	if (!sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[1],
+					  (const char __user *)regs->regs[2],
+					  SUSFS_CREATE_VIEW_SYMLINKAT);
 	ret = susfs_create_name_hidden((int)regs->regs[1],
 				       (const char __user *)regs->regs[2],
 				       SUSFS_CREATE_VIEW_SYMLINKAT, false);
@@ -141,6 +166,25 @@ static __nocfi noinline long create_wrap_linkat(const struct pt_regs *regs)
 
 	if (!orig)
 		return -ENOSYS;
+	if (sus_path_inline_lookup_active() && !sus_path_pending_present()) {
+		ret = orig(regs);
+		if (unlikely(ret == -EEXIST)) {
+			long hidden = susfs_create_name_hidden(
+				(int)regs->regs[2],
+				(const char __user *)regs->regs[3],
+				SUSFS_CREATE_VIEW_LINKAT, false);
+
+			if (hidden < 0)
+				return hidden;
+		}
+		if (unlikely(ret == -ENOTDIR) &&
+		    (sus_path_enotdir_hidden_user((int)regs->regs[0],
+						  (const char __user *)regs->regs[1]) ||
+		     sus_path_enotdir_hidden_user((int)regs->regs[2],
+						  (const char __user *)regs->regs[3])))
+			return -ENOENT;
+		return ret;
+	}
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_LINKAT, true);
@@ -169,6 +213,10 @@ static __nocfi noinline long create_wrap_compat_mkdirat(const struct pt_regs *re
 
 	if (!orig)
 		return -ENOSYS;
+	if (!susfs_create_commit_enabled() && !sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[0],
+					  (const char __user *)regs->regs[1],
+					  SUSFS_CREATE_VIEW_MKDIRAT);
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_MKDIRAT, false);
@@ -192,6 +240,10 @@ static __nocfi noinline long create_wrap_compat_mknodat(const struct pt_regs *re
 
 	if (!orig)
 		return -ENOSYS;
+	if (!sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[0],
+					  (const char __user *)regs->regs[1],
+					  SUSFS_CREATE_VIEW_MKNODAT);
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_MKNODAT, false);
@@ -208,6 +260,10 @@ static __nocfi noinline long create_wrap_compat_symlinkat(const struct pt_regs *
 
 	if (!orig)
 		return -ENOSYS;
+	if (!sus_path_pending_present())
+		return create_post_eexist(orig(regs), (int)regs->regs[1],
+					  (const char __user *)regs->regs[2],
+					  SUSFS_CREATE_VIEW_SYMLINKAT);
 	ret = susfs_create_name_hidden((int)regs->regs[1],
 				       (const char __user *)regs->regs[2],
 				       SUSFS_CREATE_VIEW_SYMLINKAT, false);
@@ -224,6 +280,25 @@ static __nocfi noinline long create_wrap_compat_linkat(const struct pt_regs *reg
 
 	if (!orig)
 		return -ENOSYS;
+	if (sus_path_inline_lookup_active() && !sus_path_pending_present()) {
+		ret = orig(regs);
+		if (unlikely(ret == -EEXIST)) {
+			long hidden = susfs_create_name_hidden(
+				(int)regs->regs[2],
+				(const char __user *)regs->regs[3],
+				SUSFS_CREATE_VIEW_LINKAT, false);
+
+			if (hidden < 0)
+				return hidden;
+		}
+		if (unlikely(ret == -ENOTDIR) &&
+		    (sus_path_enotdir_hidden_user((int)regs->regs[0],
+						  (const char __user *)regs->regs[1]) ||
+		     sus_path_enotdir_hidden_user((int)regs->regs[2],
+						  (const char __user *)regs->regs[3])))
+			return -ENOENT;
+		return ret;
+	}
 	ret = susfs_create_name_hidden((int)regs->regs[0],
 				       (const char __user *)regs->regs[1],
 				       SUSFS_CREATE_VIEW_LINKAT, true);

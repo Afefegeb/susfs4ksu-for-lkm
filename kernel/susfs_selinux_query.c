@@ -102,17 +102,45 @@ static bool susfs_q_maint_work_inited;
 static bool susfs_q_maint_stopping;
 static unsigned int susfs_q_maint_true_streak;
 
-/* The registration input.  Each name is tried as a domain and as an object
- * type, with and without the _file suffix, so a manager that injects
- * u:object_r:ksu_file:s0 is covered without naming it here.  Only the ones the
- * policy really defines resolve; the rest are skipped. */
-static const char *const susfs_sus_type_names[] = {
-	"su", "ksu", "ksud", "magisk", "zygisk", "susfs",
+/* Precomputed base contexts (domain and object_r, with and without _file
+ * suffix) so the hot security_sid_to_context() ret hook never formats strings
+ * with snprintf().  Only contexts the live policy defines resolve into the SID
+ * table; the rest are skipped at registration. */
+struct susfs_ctx_base {
+	const char *str;
+	size_t len;
 };
 
-static const char *const susfs_sus_fmts[] = {
-	"u:r:%s:s0", "u:object_r:%s:s0",
-	"u:r:%s_file:s0", "u:object_r:%s_file:s0",
+#define SUSFS_CTX_BASE(s) { (s), sizeof(s) - 1 }
+
+static const struct susfs_ctx_base susfs_sus_r_bases[] = {
+	SUSFS_CTX_BASE("u:r:su:s0"),
+	SUSFS_CTX_BASE("u:r:su_file:s0"),
+	SUSFS_CTX_BASE("u:r:ksu:s0"),
+	SUSFS_CTX_BASE("u:r:ksu_file:s0"),
+	SUSFS_CTX_BASE("u:r:ksud:s0"),
+	SUSFS_CTX_BASE("u:r:ksud_file:s0"),
+	SUSFS_CTX_BASE("u:r:magisk:s0"),
+	SUSFS_CTX_BASE("u:r:magisk_file:s0"),
+	SUSFS_CTX_BASE("u:r:zygisk:s0"),
+	SUSFS_CTX_BASE("u:r:zygisk_file:s0"),
+	SUSFS_CTX_BASE("u:r:susfs:s0"),
+	SUSFS_CTX_BASE("u:r:susfs_file:s0"),
+};
+
+static const struct susfs_ctx_base susfs_sus_obj_bases[] = {
+	SUSFS_CTX_BASE("u:object_r:su:s0"),
+	SUSFS_CTX_BASE("u:object_r:su_file:s0"),
+	SUSFS_CTX_BASE("u:object_r:ksu:s0"),
+	SUSFS_CTX_BASE("u:object_r:ksu_file:s0"),
+	SUSFS_CTX_BASE("u:object_r:ksud:s0"),
+	SUSFS_CTX_BASE("u:object_r:ksud_file:s0"),
+	SUSFS_CTX_BASE("u:object_r:magisk:s0"),
+	SUSFS_CTX_BASE("u:object_r:magisk_file:s0"),
+	SUSFS_CTX_BASE("u:object_r:zygisk:s0"),
+	SUSFS_CTX_BASE("u:object_r:zygisk_file:s0"),
+	SUSFS_CTX_BASE("u:object_r:susfs:s0"),
+	SUSFS_CTX_BASE("u:object_r:susfs_file:s0"),
 };
 
 #define SUSFS_SUS_TYPE_MAX	256
@@ -165,33 +193,49 @@ void susfs_selinux_sid_add(u32 sid)
 		susfs_sus_tab_add(sid);
 }
 
-bool susfs_selinux_context_base_hidden(const char *ctx)
+static bool susfs_ctx_base_match(const char *ctx,
+				 const struct susfs_ctx_base *tab, size_t n)
 {
-	size_t i, j;
+	size_t i;
 
-	if (!ctx)
-		return false;
-	for (i = 0; i < ARRAY_SIZE(susfs_sus_type_names); i++) {
-		for (j = 0; j < ARRAY_SIZE(susfs_sus_fmts); j++) {
-			char base[64];
-			size_t blen;
+	for (i = 0; i < n; i++) {
+		size_t blen = tab[i].len;
 
-			snprintf(base, sizeof(base), susfs_sus_fmts[j],
-				 susfs_sus_type_names[i]);
-			blen = strlen(base);
-			if (!strncmp(ctx, base, blen) &&
-			    (!ctx[blen] || ctx[blen] == ':'))
-				return true;
-		}
+		if (!strncmp(ctx, tab[i].str, blen) &&
+		    (!ctx[blen] || ctx[blen] == ':'))
+			return true;
 	}
 	return false;
 }
 
-static void susfs_sus_tab_try(const char *ctx)
+bool susfs_selinux_context_base_hidden(const char *ctx)
+{
+	char c;
+
+	if (!ctx || ctx[0] != 'u' || ctx[1] != ':')
+		return false;
+	if (ctx[2] == 'r' && ctx[3] == ':') {
+		c = ctx[4];
+		if (c != 's' && c != 'k' && c != 'm' && c != 'z')
+			return false;
+		return susfs_ctx_base_match(ctx, susfs_sus_r_bases,
+					    ARRAY_SIZE(susfs_sus_r_bases));
+	}
+	if (!strncmp(ctx + 2, "object_r:", 9)) {
+		c = ctx[11];
+		if (c != 's' && c != 'k' && c != 'm' && c != 'z')
+			return false;
+		return susfs_ctx_base_match(ctx, susfs_sus_obj_bases,
+					    ARRAY_SIZE(susfs_sus_obj_bases));
+	}
+	return false;
+}
+
+static void susfs_sus_tab_try(const char *ctx, size_t len)
 {
 	u32 sid = 0;
 
-	if (susfs_security_context_sid(ctx, strlen(ctx), &sid))
+	if (susfs_security_context_sid(ctx, len, &sid))
 		return;
 	susfs_sus_tab_add(sid);
 	SUSFS_LOGI("selinux_query: registered %s sid=%u\n", ctx, sid);
@@ -203,16 +247,14 @@ static void susfs_sus_tab_try(const char *ctx)
  * device whose manager never injected that type. */
 void susfs_selinux_sus_type_register(void)
 {
-	char ctx[64];
-	size_t i, j;
+	size_t i;
 
-	for (i = 0; i < ARRAY_SIZE(susfs_sus_type_names); i++) {
-		for (j = 0; j < ARRAY_SIZE(susfs_sus_fmts); j++) {
-			snprintf(ctx, sizeof(ctx), susfs_sus_fmts[j],
-				 susfs_sus_type_names[i]);
-			susfs_sus_tab_try(ctx);
-		}
-	}
+	for (i = 0; i < ARRAY_SIZE(susfs_sus_r_bases); i++)
+		susfs_sus_tab_try(susfs_sus_r_bases[i].str,
+				  susfs_sus_r_bases[i].len);
+	for (i = 0; i < ARRAY_SIZE(susfs_sus_obj_bases); i++)
+		susfs_sus_tab_try(susfs_sus_obj_bases[i].str,
+				  susfs_sus_obj_bases[i].len);
 	SUSFS_LOGI("selinux_query: hidden table holds %d sids\n",
 		   READ_ONCE(susfs_sus_tab_count));
 }
@@ -271,11 +313,8 @@ susfs_q_write_context(struct file *file, char *buf, size_t size)
 	if (rc)
 		return rc;
 
-	if (susfs_context_hidden(buf, size)) {
-		SUSFS_LOGI("selinux_query: context hidden (pid %d)\n",
-			   current->pid);
+	if (susfs_context_hidden(buf, size))
 		return -EINVAL;
-	}
 	return susfs_q_context_orig(file, buf, size);
 }
 
@@ -303,10 +342,8 @@ susfs_q_write_access(struct file *file, char *buf, size_t size)
 	(void)tclass;
 
 	if (susfs_context_hidden(scon, strlen(scon)) ||
-	    susfs_context_hidden(tcon, strlen(tcon))) {
-		SUSFS_LOGI("selinux_query: av hidden (pid %d)\n", current->pid);
+	    susfs_context_hidden(tcon, strlen(tcon)))
 		return -EINVAL;
-	}
 	return susfs_q_access_orig(file, buf, size);
 }
 

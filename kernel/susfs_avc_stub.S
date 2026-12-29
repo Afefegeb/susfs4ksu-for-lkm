@@ -53,7 +53,7 @@ susfs_avc_stub:
 	ret	x16
 .Ldeny:
 	/* deny: no need to restore the arguments, only LR and the stack */
-	ldr	x30, [sp, #144]
+	ldr	x30, [sp, #152]
 	add	sp, sp, #160
 	ret
 	.size	susfs_avc_stub, . - susfs_avc_stub

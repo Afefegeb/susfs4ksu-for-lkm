@@ -115,9 +115,11 @@ static __nocfi noinline long mm_check_or_orig(const struct pt_regs *regs,
 {
 	susfs_syscall_fn_t orig;
 	const char __user *upath;
-	char *buf;
+	char sbuf[256];
+	char *buf = sbuf;
+	char *hbuf = NULL;
 	struct path path;
-	long rc;
+	long n, rc;
 
 	/* READ_ONCE needs an lvalue, so the two tables are read one at a time. */
 	if (compat)
@@ -127,17 +129,30 @@ static __nocfi noinline long mm_check_or_orig(const struct pt_regs *regs,
 
 	if (!orig)
 		return -ENOSYS;
+	/* Fast path: when SUS_MOUNT hiding is off or the caller is not an app,
+	 * skip user copy and extra path walk completely. */
+	if (!sus_mount_hide_active())
+		return orig(regs);
+	if (__kuid_val(current_uid()) % 100000 < 10000)
+		return orig(regs);
 	upath = (const char __user *)regs->regs[1];
 	if (!upath)
 		return orig(regs);
-	buf = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!buf)
+	n = strncpy_from_user(sbuf, upath, sizeof(sbuf));
+	if (n <= 0)
 		return orig(regs);
-	if (strncpy_from_user(buf, upath, PATH_MAX) <= 0) {
-		kfree(buf);
-		return orig(regs);
+	if (n >= (long)sizeof(sbuf)) {
+		hbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (!hbuf)
+			return orig(regs);
+		n = strncpy_from_user(hbuf, upath, PATH_MAX);
+		if (n <= 0) {
+			kfree(hbuf);
+			return orig(regs);
+		}
+		hbuf[n < PATH_MAX ? n : PATH_MAX - 1] = '\0';
+		buf = hbuf;
 	}
-	buf[PATH_MAX - 1] = '\0';
 	rc = 0;
 	if (!kern_path(buf, 0, &path)) {
 		bool hidden = sus_mount_path_hidden(&path);
@@ -146,7 +161,7 @@ static __nocfi noinline long mm_check_or_orig(const struct pt_regs *regs,
 		if (hidden)
 			rc = -ENOENT;
 	}
-	kfree(buf);
+	kfree(hbuf);
 	if (rc)
 		return rc;
 	return orig(regs);
@@ -220,18 +235,31 @@ static struct susfs_hook mm_reg[ARRAY_SIZE(mm_hooks)];
 int susfs_mount_mnt_init(void)
 {
 	int i, inline_ok, fp_ok = 0;
+	bool lookup_ok, open_ok;
 
 	/* Preferred landing point: the centre's lookup ret hooks. */
-	inline_ok = 0;
-	inline_ok += susfs_hook_register(&mount_mnt_lookup_file) >= 0;
-	inline_ok += susfs_hook_register(&mount_mnt_lookup_vfs) >= 0;
-	inline_ok += susfs_hook_register(&mount_mnt_openat) >= 0;
-	SUSFS_LOGI("mount_mnt: lookup inline %d/3\n", inline_ok);
+	lookup_ok = susfs_hook_register(&mount_mnt_lookup_file) >= 0;
+	lookup_ok |= susfs_hook_register(&mount_mnt_lookup_vfs) >= 0;
+	open_ok = susfs_hook_register(&mount_mnt_openat) >= 0;
+	inline_ok = (mount_mnt_lookup_file.backend != SUSFS_HOOK_BACKEND_NONE) +
+		    (mount_mnt_lookup_vfs.backend != SUSFS_HOOK_BACKEND_NONE) +
+		    (mount_mnt_openat.backend != SUSFS_HOOK_BACKEND_NONE);
+	SUSFS_LOGI("mount_mnt: lookup inline %d/3 (lookup=%d open=%d)\n",
+		   inline_ok, (int)lookup_ok, (int)open_ok);
 
-	/* Fallback: syscall entries that resolve the path themselves. */
+	/* When inline lookup and open faces are both armed, every path-shape
+	 * syscall is already covered without double-walking in FP wrappers. */
+	if (lookup_ok && open_ok)
+		return 0;
+
+	/* Fallback: only arm FP entries for the uncovered half. */
 	if (susfs_fp_init())
 		return inline_ok ? 0 : -ENOENT;
 	for (i = 0; i < (int)ARRAY_SIZE(mm_hooks); i++) {
+		bool is_open = (i == MM_OPENAT || i == MM_OPENAT2);
+
+		if (is_open ? open_ok : lookup_ok)
+			continue;
 		mm_reg[i].owner = "mount_mnt";
 		mm_reg[i].name = mm_hooks[i].name;
 		mm_reg[i].target = SUSFS_HOOK_TARGET_FP;

@@ -35,6 +35,8 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/list.h>
+#include <linux/rculist.h>
+#include <linux/hash.h>
 #include <linux/spinlock.h>
 #include <linux/namei.h>
 #include <linux/fs.h>
@@ -127,10 +129,16 @@ struct linux_dirent64 {
 struct sus_path_entry {
     struct list_head list;
     struct list_head retiring_list;
+    struct hlist_node ino_node;
+    struct rcu_head rcu;
     struct super_block *sb;
+    /* Cached filesystem type so RCU readers can match self_protect procfs rules
+     * without dereferencing e->inode after retire. */
+    const struct file_system_type *fs_type;
     /* ihold'ed once resolved, NULL while PENDING (registered for a path that does
      * not exist yet, upstream's _LOOP variant); a pending rule pins nothing. */
     struct inode *inode;
+    bool ino_hashed;
     /* The i_op this inode had before sus_path_iop_arm() pointed it at our copy (NULL
      * when nothing was swapped).  Restored before the ihold() is dropped, so the inode
      * is still alive and the store is safe. */
@@ -198,7 +206,32 @@ static void sus_path_entry_set_path(struct sus_path_entry *e, const char *path);
 
 static LIST_HEAD(sus_path_list);
 static LIST_HEAD(sus_path_retiring);
+#define SUS_PATH_HASH_BITS 8
+#define SUS_PATH_HASH_BUCKETS (1U << SUS_PATH_HASH_BITS)
+static struct hlist_head sus_path_ino_hash[SUS_PATH_HASH_BUCKETS];
 static DEFINE_SPINLOCK(sus_path_lock);
+
+static inline u32 sus_path_ino_bucket(u64 ino)
+{
+    return (u32)hash_64(ino, SUS_PATH_HASH_BITS);
+}
+
+static inline void sus_path_hash_add_locked(struct sus_path_entry *e)
+{
+    if (!e->ino_hashed) {
+        hlist_add_head_rcu(&e->ino_node,
+                           &sus_path_ino_hash[sus_path_ino_bucket(e->ino)]);
+        e->ino_hashed = true;
+    }
+}
+
+static inline void sus_path_hash_del_locked(struct sus_path_entry *e)
+{
+    if (e->ino_hashed) {
+        hlist_del_rcu(&e->ino_node);
+        e->ino_hashed = false;
+    }
+}
 static DEFINE_MUTEX(sus_path_lifecycle_lock);
 static DECLARE_WAIT_QUEUE_HEAD(sus_path_release_wait);
 static unsigned int sus_path_count;
@@ -223,6 +256,7 @@ static DECLARE_DELAYED_WORK(sus_path_pending_wq, sus_path_pending_work);
 
 static void sus_path_retire_entry(struct sus_path_entry *e, struct list_head *doomed)
 {
+    sus_path_hash_del_locked(e);
     list_move_tail(&e->list, doomed);
     sus_path_count--;
     if (!e->self_protect && sus_path_user_count)
@@ -265,7 +299,7 @@ static bool sus_path_release_one(struct super_block *sb, const char *path,
         spin_unlock(&sus_path_lock);
         wake_up_all(&sus_path_release_wait);
     }
-    kfree(found);
+    kfree_rcu(found, rcu);
     return true;
 }
 
@@ -686,12 +720,14 @@ static int sus_path_resolve_pending(void)
         }
         if (slot && inode && !rc) {
             slot->sb = inode->i_sb;
+            slot->fs_type = inode->i_sb->s_type;
             slot->dev = (u64)inode->i_sb->s_dev;
             slot->ino = (u64)inode->i_ino;
             slot->procfs = inode->i_sb->s_magic == PROC_SUPER_MAGIC;
             strscpy(slot->name, name, sizeof(slot->name));
             slot->inode = inode;
             inode = NULL;               /* the table holds the reference now */
+            sus_path_hash_add_locked(slot);
             atomic_dec(&sus_path_n_pending);
             resolved++;
             published = true;
@@ -1176,6 +1212,9 @@ static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
                                const char *name,
                                const struct sus_path_rule_facts *f)
 {
+    bool ctrl = false;
+    bool hide_apps = sus_path_hide_from_apps();
+
     memset(v, 0, sizeof(*v));
     v->face = face;
     v->ino = ino;
@@ -1190,37 +1229,45 @@ static void sus_path_view_fill(struct sus_path_view *v, enum sus_path_face face,
     v->self_protect = f->self_protect;
     v->user_rule = f->user_rule;
     v->caller_uid = current_uid().val;
-    v->caller_is_app = susfs_is_current_proc_umounted_app();
-    v->caller_is_su = susfs_control_visible();
-    v->hide_from_apps = sus_path_hide_from_apps();
-    v->control_visible = susfs_control_visible();
+    v->hide_from_apps = hide_apps;
+    if (f->self_protect)
+        ctrl = susfs_control_visible();
+    v->caller_is_su = ctrl;
+    v->control_visible = ctrl;
+    if (f->user_rule && hide_apps && !(f->self_protect && !ctrl))
+        v->caller_is_app = susfs_is_current_proc_umounted_app();
 }
 
 int sus_path_rule_facts_inode(struct inode *inode,
                               struct sus_path_rule_facts *facts)
 {
     struct sus_path_entry *e;
-    u64 dev;
+    struct hlist_head *head;
+    const struct file_system_type *fs_type;
+    u64 ino, dev;
 
     if (!facts)
         return -EINVAL;
     memset(facts, 0, sizeof(*facts));
     if (!inode || !READ_ONCE(sus_path_count))
         return 0;
+    ino = (u64)inode->i_ino;
     dev = (u64)inode->i_sb->s_dev;
+    fs_type = inode->i_sb->s_type;
+    head = &sus_path_ino_hash[sus_path_ino_bucket(ino)];
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
+    rcu_read_lock();
+    hlist_for_each_entry_rcu(e, head, ino_node) {
         bool hit = false, identity = false;
 
-        if (e->inode == inode) {
+        if (READ_ONCE(e->inode) == inode) {
             hit = true;
-        } else if (e->ino && e->ino == (u64)inode->i_ino) {
+        } else if (e->ino && e->ino == ino) {
             if (e->dev == dev) {
                 hit = true;
                 identity = true;
-            } else if (e->self_protect && e->inode &&
-                       e->inode->i_sb->s_type == inode->i_sb->s_type) {
+            } else if (e->self_protect && e->fs_type &&
+                       e->fs_type == fs_type) {
                 hit = true;
                 identity = true;
             }
@@ -1233,10 +1280,10 @@ int sus_path_rule_facts_inode(struct inode *inode,
             facts->self_protect = true;
         else
             facts->user_rule = true;
-        if (!e->inode)
-            facts->pending = true;
+        if (facts->self_protect && facts->user_rule)
+            break;
     }
-    spin_unlock(&sus_path_lock);
+    rcu_read_unlock();
     return 0;
 }
 
@@ -1244,26 +1291,28 @@ int sus_path_rule_facts_dirent(u64 ino, const char *name,
                                struct sus_path_rule_facts *facts)
 {
     struct sus_path_entry *e;
+    struct hlist_head *head;
 
     if (!facts)
         return -EINVAL;
     memset(facts, 0, sizeof(*facts));
     if (!ino || !name || !READ_ONCE(sus_path_count))
         return 0;
+    head = &sus_path_ino_hash[sus_path_ino_bucket(ino)];
 
-    spin_lock(&sus_path_lock);
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (!e->ino || e->ino != ino || strcmp(e->name, name))
+    rcu_read_lock();
+    hlist_for_each_entry_rcu(e, head, ino_node) {
+        if (e->ino != ino || strcmp(e->name, name))
             continue;
         facts->matched = true;
         if (e->self_protect)
             facts->self_protect = true;
         else
             facts->user_rule = true;
-        if (!e->inode)
-            facts->pending = true;
+        if (facts->self_protect && facts->user_rule)
+            break;
     }
-    spin_unlock(&sus_path_lock);
+    rcu_read_unlock();
     return 0;
 }
 
@@ -1319,6 +1368,7 @@ int sus_path_rule_match(const struct susfs_create_view *v,
                         struct sus_path_match *out)
 {
     struct sus_path_entry *e;
+    struct hlist_head *head;
 
     if (!v || !out)
         return -EINVAL;
@@ -1326,15 +1376,13 @@ int sus_path_rule_match(const struct susfs_create_view *v,
     if (!READ_ONCE(sus_path_count))
         return 0;
 
-    spin_lock(&sus_path_lock);
     if (!v->ino || !v->s_dev) {
         /* An absent target has no inode; only pending path rules can answer.
          * Match the full path so a same-named file in another directory cannot
          * inherit the rule. */
-        if (!v->path[0]) {
-            spin_unlock(&sus_path_lock);
+        if (!atomic_read(&sus_path_n_pending) || !v->path[0])
             return 0;
-        }
+        spin_lock(&sus_path_lock);
         list_for_each_entry(e, &sus_path_list, list) {
             if (e->inode || !e->path[0] || strcmp(e->path, v->path))
                 continue;
@@ -1350,9 +1398,9 @@ int sus_path_rule_match(const struct susfs_create_view *v,
         spin_unlock(&sus_path_lock);
         return 0;
     }
-    list_for_each_entry(e, &sus_path_list, list) {
-        if (!e->inode || !e->ino)
-            continue;
+    head = &sus_path_ino_hash[sus_path_ino_bucket(v->ino)];
+    rcu_read_lock();
+    hlist_for_each_entry_rcu(e, head, ino_node) {
         if (e->dev != v->s_dev || e->ino != v->ino)
             continue;
         out->rule_matched = true;
@@ -1362,8 +1410,10 @@ int sus_path_rule_match(const struct susfs_create_view *v,
             out->self_protect = true;
         else
             out->ordinary_rule = true;
+        if (out->self_protect && out->ordinary_rule && out->procfs)
+            break;
     }
-    spin_unlock(&sus_path_lock);
+    rcu_read_unlock();
     return 0;
 }
 
@@ -1388,6 +1438,16 @@ bool sus_path_user_rules_present(void)
 {
     return READ_ONCE(sus_path_user_count) > 0 ||
            atomic_read(&sus_path_n_pending) > 0;
+}
+
+bool sus_path_pending_present(void)
+{
+    return atomic_read(&sus_path_n_pending) > 0;
+}
+
+bool sus_path_dirent_active(void)
+{
+    return READ_ONCE(sus_path_count) > 0 || READ_ONCE(hide_name[0]) != '\0';
 }
 
 static int sus_path_inode_getattr(const struct path *path)
@@ -1479,6 +1539,7 @@ static bool sus_path_path_hidden(const struct path *path)
 #define ENOTDIR_TRIM_MAX 8
 
 static struct task_struct *enotdir_bypass_tasks[ENOTDIR_BYPASS_SLOTS];
+static atomic_t enotdir_bypass_active = ATOMIC_INIT(0);
 static struct file *(*sp_fget_raw_fn)(unsigned int fd);
 static char *(*sp_d_path_fn)(const struct path *path, char *buf, int buflen);
 
@@ -1495,9 +1556,12 @@ static __nocfi noinline char *sp_d_path(const struct path *path, char *buf,
 
 bool sus_path_lookup_bypassed(void)
 {
-    struct task_struct *me = current;
+    struct task_struct *me;
     int i;
 
+    if (likely(!atomic_read(&enotdir_bypass_active)))
+        return false;
+    me = current;
     for (i = 0; i < ENOTDIR_BYPASS_SLOTS; i++) {
         if (READ_ONCE(enotdir_bypass_tasks[i]) == me)
             return true;
@@ -1513,16 +1577,20 @@ static int enotdir_bypass_enter(void)
     if (sus_path_lookup_bypassed())
         return -1;
     for (i = 0; i < ENOTDIR_BYPASS_SLOTS; i++) {
-        if (cmpxchg(&enotdir_bypass_tasks[i], NULL, me) == NULL)
+        if (cmpxchg(&enotdir_bypass_tasks[i], NULL, me) == NULL) {
+            atomic_inc(&enotdir_bypass_active);
             return i;
+        }
     }
     return -1;
 }
 
 static void enotdir_bypass_leave(int slot)
 {
-    if (slot >= 0 && slot < ENOTDIR_BYPASS_SLOTS)
+    if (slot >= 0 && slot < ENOTDIR_BYPASS_SLOTS) {
         WRITE_ONCE(enotdir_bypass_tasks[slot], NULL);
+        atomic_dec(&enotdir_bypass_active);
+    }
 }
 
 static bool enotdir_caller_eligible(void)
@@ -1577,7 +1645,10 @@ static bool enotdir_prepend_dfd(int dfd, char *probe, size_t probe_sz)
 
 bool sus_path_enotdir_hidden(int dfd, const char *name)
 {
-    char *probe;
+    char sbuf[256];
+    char *hbuf = NULL;
+    char *probe = sbuf;
+    size_t probe_sz = sizeof(sbuf);
     ssize_t slen;
     size_t len;
     int slot, depth;
@@ -1586,17 +1657,21 @@ bool sus_path_enotdir_hidden(int dfd, const char *name)
     if (!name || !name[0] || !enotdir_caller_eligible())
         return false;
 
-    probe = kmalloc(PATH_MAX, GFP_KERNEL);
-    if (!probe)
-        return false;
-
-    slen = strscpy(probe, name, PATH_MAX);
-    if (slen <= 0)
-        goto out_free;
+    slen = strscpy(sbuf, name, sizeof(sbuf));
+    if (slen < 0 || (sbuf[0] != '/' && dfd != AT_FDCWD)) {
+        hbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+        if (!hbuf)
+            return false;
+        probe = hbuf;
+        probe_sz = PATH_MAX;
+        slen = strscpy(probe, name, PATH_MAX);
+        if (slen <= 0)
+            goto out_free;
+    }
     len = (size_t)slen;
 
     if (probe[0] != '/' && dfd != AT_FDCWD) {
-        if (!enotdir_prepend_dfd(dfd, probe, PATH_MAX))
+        if (!enotdir_prepend_dfd(dfd, probe, probe_sz))
             goto out_free;
         len = strlen(probe);
     }
@@ -1642,18 +1717,25 @@ bool sus_path_enotdir_hidden(int dfd, const char *name)
 
     enotdir_bypass_leave(slot);
 out_free:
-    kfree(probe);
+    kfree(hbuf);
     return hidden;
 }
 
 bool sus_path_enotdir_hidden_user(int dfd, const char __user *uname)
 {
+    char sbuf[256];
     char *kbuf;
     long n;
     bool hidden;
 
     if (!uname || !enotdir_caller_eligible())
         return false;
+
+    n = strncpy_from_user(sbuf, uname, sizeof(sbuf));
+    if (n <= 0)
+        return false;
+    if (n < (long)sizeof(sbuf))
+        return sus_path_enotdir_hidden(dfd, sbuf);
 
     kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
     if (!kbuf)
@@ -1685,7 +1767,10 @@ static int sus_path_parent_write_perm(struct inode *dir)
 
 long sus_path_open_err(int dfd, const char *name, bool has_creat, long orig_err)
 {
-    char *probe;
+    char sbuf[256];
+    char *hbuf = NULL;
+    char *probe = sbuf;
+    size_t probe_sz = sizeof(sbuf);
     const char *parent_str, *last;
     struct path tmp, parent;
     ssize_t slen;
@@ -1700,17 +1785,21 @@ long sus_path_open_err(int dfd, const char *name, bool has_creat, long orig_err)
     if (orig_err == -ENOTDIR)
         return sus_path_enotdir_hidden(dfd, name) ? -ENOENT : 0;
 
-    probe = kmalloc(PATH_MAX, GFP_KERNEL);
-    if (!probe)
-        return 0;
-
-    slen = strscpy(probe, name, PATH_MAX);
-    if (slen <= 0)
-        goto out_free;
+    slen = strscpy(sbuf, name, sizeof(sbuf));
+    if (slen < 0 || (sbuf[0] != '/' && dfd != AT_FDCWD)) {
+        hbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+        if (!hbuf)
+            return 0;
+        probe = hbuf;
+        probe_sz = PATH_MAX;
+        slen = strscpy(probe, name, PATH_MAX);
+        if (slen <= 0)
+            goto out_free;
+    }
     len = (size_t)slen;
 
     if (probe[0] != '/' && dfd != AT_FDCWD) {
-        if (!enotdir_prepend_dfd(dfd, probe, PATH_MAX))
+        if (!enotdir_prepend_dfd(dfd, probe, probe_sz))
             goto out_free;
         len = strlen(probe);
     }
@@ -1793,18 +1882,25 @@ long sus_path_open_err(int dfd, const char *name, bool has_creat, long orig_err)
     path_put(&parent);
 
 out_free:
-    kfree(probe);
+    kfree(hbuf);
     return res;
 }
 
 long sus_path_open_err_user(int dfd, const char __user *uname, bool has_creat,
                             long orig_err)
 {
+    char sbuf[256];
     char *kbuf;
     long n, res;
 
     if (!uname || !enotdir_caller_eligible())
         return 0;
+
+    n = strncpy_from_user(sbuf, uname, sizeof(sbuf));
+    if (n <= 0)
+        return 0;
+    if (n < (long)sizeof(sbuf))
+        return sus_path_open_err(dfd, sbuf, has_creat, orig_err);
 
     kbuf = kmalloc(PATH_MAX, GFP_KERNEL);
     if (!kbuf)
@@ -3025,6 +3121,7 @@ static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
         if (merge_pending && e->inode && !cur->inode &&
             !strcmp(cur->path, e->path)) {
             cur->sb = e->sb;
+            cur->fs_type = e->fs_type;
             cur->dev = e->dev;
             cur->ino = e->ino;
             cur->procfs = e->procfs;
@@ -3037,6 +3134,7 @@ static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
             e->orig_iop = NULL;
             cur->inode = e->inode;
             e->inode = NULL;
+            sus_path_hash_add_locked(cur);
             atomic_dec(&sus_path_n_pending);
             sus_path_relax_mode(cur);
             rc = 1;
@@ -3051,10 +3149,12 @@ static int sus_path_publish_entry(struct sus_path_entry *e, bool merge_pending)
     sus_path_count++;
     if (!e->self_protect)
         sus_path_user_count++;
-    if (e->inode)
+    if (e->inode) {
+        sus_path_hash_add_locked(e);
         sus_path_relax_mode(e);
-    else
+    } else {
         atomic_inc(&sus_path_n_pending);
+    }
 out:
     spin_unlock(&sus_path_lock);
     mutex_unlock(&sus_path_lifecycle_lock);
@@ -3082,6 +3182,7 @@ static int sus_path_add_hidden_ex(const char *path, bool self_protect)
         return -ENOMEM;
     }
     e->sb = inode->i_sb;
+    e->fs_type = inode->i_sb->s_type;
     e->dev = (u64)inode->i_sb->s_dev;
     e->ino = (u64)inode->i_ino;
     e->procfs = inode->i_sb->s_magic == PROC_SUPER_MAGIC;
@@ -3206,20 +3307,24 @@ static atomic_t n_lookup_hidden = ATOMIC_INIT(0);
 static int sus_path_lookup_pre(void *p)
 {
 	struct susfs_inode_ctx *ctx = p;
-	unsigned int n;
 
 	/* Sparse case: with no rule the inline face must cost almost nothing, so
 	 * the count is checked before any counter or hash work. */
 	if (!READ_ONCE(sus_path_count))
 		return 0;
-	n = (unsigned int)atomic_inc_return(&n_lookup_enter);
+	/* Avoid global atomic RMW contention on every lookup once the initial
+	 * diagnostic lines have been logged. */
+	if (unlikely(atomic_read(&n_lookup_enter) < 8)) {
+		unsigned int n = (unsigned int)atomic_inc_return(&n_lookup_enter);
 
-	if (n <= 8u)
-		pr_info("sus_path: path_lookupat enter #%u ino=%lu dev=%u\n", n,
-			ctx->inode ? (unsigned long)ctx->inode->i_ino : 0UL,
-			ctx->inode ? (unsigned int)ctx->inode->i_sb->s_dev : 0U);
+		if (n <= 8u)
+			pr_info("sus_path: path_lookupat enter #%u ino=%lu dev=%u\n", n,
+				ctx->inode ? (unsigned long)ctx->inode->i_ino : 0UL,
+				ctx->inode ? (unsigned int)ctx->inode->i_sb->s_dev : 0U);
+	}
 	if (ctx->path && sus_path_path_hidden(ctx->path)) {
-		if ((unsigned int)atomic_inc_return(&n_lookup_hidden) <= 5u)
+		if (unlikely(atomic_read(&n_lookup_hidden) < 5) &&
+		    (unsigned int)atomic_inc_return(&n_lookup_hidden) <= 5u)
 			pr_info("sus_path: lookup hidden ino=%lu dev=%u\n",
 				(unsigned long)ctx->inode->i_ino,
 				(unsigned int)ctx->inode->i_sb->s_dev);
@@ -3250,6 +3355,12 @@ static struct susfs_hook sus_path_openat_vfs = {
 	.target = SUSFS_HOOK_TARGET_PATH_OPENAT,
 	.pre = sus_path_lookup_pre,
 };
+
+bool sus_path_inline_lookup_active(void)
+{
+	return READ_ONCE(sus_path_lookup_file_hooked) ||
+	       READ_ONCE(sus_path_lookup_hooked);
+}
 
 /* Whether the path-based layer actually hides: the first inline face that
  * installed, or the LSM pair when no inline is available. */
@@ -3532,6 +3643,7 @@ void sus_path_exit(void)
     while (sus_path_release_one(NULL, NULL, false))
         ;
     wait_event(sus_path_release_wait, !sus_path_releases_pending(NULL));
+    synchronize_rcu();
     /* Every entry restored its inode's i_op before dropping the reference (see
      * sus_path_iop_restore()), so nothing points at these copies any more; the copies
      * themselves are ours and go with the module. */
@@ -3596,6 +3708,7 @@ void sus_path_supercall(unsigned int cmd, void __user **arg)
     }
     if (inode) {
         e->sb = inode->i_sb;
+        e->fs_type = inode->i_sb->s_type;
         e->dev = (u64)inode->i_sb->s_dev;
         e->ino = (u64)inode->i_ino;
         e->procfs = inode->i_sb->s_magic == PROC_SUPER_MAGIC;

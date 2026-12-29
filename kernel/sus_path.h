@@ -48,6 +48,15 @@ bool sus_path_no_extra(void);
  * when only those exist. */
 bool sus_path_user_rules_present(void);
 
+/* Whether any unresolved pending sus_path rule is waiting in the table. */
+bool sus_path_pending_present(void);
+
+/* Whether an inline lookup face (filename_lookup/path_lookupat) is active. */
+bool sus_path_inline_lookup_active(void);
+
+/* Whether the dirent filter has any rule (table entry or hide_name) active. */
+bool sus_path_dirent_active(void);
+
 /* Per-task reentrancy guard active while sus_path_enotdir_hidden() performs its own
  * internal kern_path() probe, so lookup hooks neither recurse nor hide the probe result. */
 bool sus_path_lookup_bypassed(void);
