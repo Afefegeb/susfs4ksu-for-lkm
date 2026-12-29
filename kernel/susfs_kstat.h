@@ -2,6 +2,7 @@
 #ifndef __SUSFS_KSTAT_H
 #define __SUSFS_KSTAT_H
 
+#include <linux/types.h>
 #include <linux/compiler_types.h>
 
 int susfs_kstat_init(void);
